@@ -242,16 +242,19 @@ def scan_all(notify: bool = True, *, today: date | None = None) -> dict:
             (round_trip.origin, round_trip.destination)
             for round_trip in round_trips
         }
-        for route in cfg.routes:
+        for route, route_summary in zip(cfg.routes, summary["routes"]):
             required = route_is_active(route, scan_date) and bool(
                 route.departure_start or route.departure_end
-                or route.alert_below or route.top_n_alerts
             )
             if required and (route.origin, route.destination) not in routes_with_combos:
                 raise ScanHealthError(
                     f"required route {route.origin}-{route.destination} "
                     "produced no round-trip combinations"
                 )
+            if (route_summary["active"] and not route.departure_start
+                    and not route.departure_end
+                    and (route.origin, route.destination) not in routes_with_combos):
+                route_summary["round_trip_status"] = "no_matching_round_trips"
         sent_rt = 0
         if notifications_enabled:
             legacy_routes: list[tuple[str, str]] = []

@@ -256,9 +256,11 @@ class HokkaidoMonitorTests(unittest.TestCase):
         one_way_notifier.assert_not_called()
         round_trip_notifier.assert_not_called()
 
-    def test_required_route_without_compatible_combo_fails_before_notifier(self) -> None:
+    def test_dated_required_route_without_compatible_combo_fails_before_notifier(self) -> None:
         cfg = AppConfig.load(CONFIG_PATH)
         cts = next(r for r in cfg.routes if (r.origin, r.destination) == ("TPE", "CTS"))
+        cts.departure_start = "2026-10-10"
+        cts.departure_end = "2026-10-31"
         departure = date(2026, 10, 15)
         out_offer = FlightOffer(
             source="test", airline="JX", flight_number="JX850",
@@ -286,6 +288,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
         # A legacy route having a valid combo must not mask CTS having none.
         legacy_combo = SimpleNamespace(origin="TPE", destination="NRT")
         with (
+            patch("app.scanner.get_config", return_value=cfg),
             patch("app.scanner._scan_route_direction", side_effect=scan_direction),
             patch("app.scanner._persist_offers"),
             patch("app.scanner._record_price_history"),
@@ -297,6 +300,50 @@ class HokkaidoMonitorTests(unittest.TestCase):
             ):
                 scan_all(notify=True, today=date(2026, 10, 14))
         notifier.assert_not_called()
+
+    def test_rolling_required_route_without_matching_dates_reports_no_matches(self) -> None:
+        today = date.today()
+        cfg = AppConfig.load(CONFIG_PATH)
+        cfg.routes = [r for r in cfg.routes if r.destination == "CTS"]
+
+        class SparseSource:
+            name = "live-test"
+
+            def search(self, origin, destination, departure_date):
+                offset = 7 if origin == "TPE" else 9
+                if departure_date != today + timedelta(days=offset):
+                    return []
+                departure = datetime.combine(departure_date, datetime.min.time()).replace(hour=10)
+                return [FlightOffer(
+                    source=self.name, airline="JX", flight_number="JX850",
+                    origin=origin, destination=destination,
+                    departure_at=departure, arrival_at=departure + timedelta(hours=4),
+                    duration_minutes=240, stops=0, price_twd=9_000,
+                )]
+
+        init_db()
+        with session_scope() as db:
+            db.execute(delete(RoundTrip))
+            db.execute(delete(Flight))
+        aggregator = Aggregator([SparseSource()])
+        with (
+            patch("app.scanner.get_config", return_value=cfg),
+            patch("app.scanner.Aggregator", return_value=aggregator),
+            patch("app.scanner.send_alert") as single_notifier,
+            patch("app.scanner.send_round_trip_alert") as notifier,
+        ):
+            summary = scan_all(notify=True, today=today)
+        self.assertEqual(summary["total_offers"], 2)
+        self.assertEqual(summary["round_trips"], 0)
+        self.assertEqual(summary["round_trip_alerts_sent"], 0)
+        self.assertEqual(summary["routes"][0]["out_offers"], 1)
+        self.assertEqual(summary["routes"][0]["in_offers"], 1)
+        self.assertEqual(summary["routes"][0]["round_trip_status"], "no_matching_round_trips")
+        notifier.assert_not_called()
+        single_notifier.assert_not_called()
+        with session_scope() as db:
+            self.assertEqual(db.query(Flight).count(), 2)
+            self.assertEqual(db.query(RoundTrip).count(), 0)
 
     def test_legacy_offers_with_no_deal_combinations_succeeds(self) -> None:
         cfg = AppConfig.load(CONFIG_PATH)
