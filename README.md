@@ -8,7 +8,7 @@ Real-time alerts, price trends, low-fare calendar heatmap, multi-source aggregat
 ## 🚀 Features
 
 ### ✈️ Flight search
-- Taiwan (TPE / TSA / KHH) → Japan (NRT / HND / KIX / FUK / OKA / CTS)
+- Taiwan (TPE / TSA / KHH) → Japan (NRT / HND / KIX / FUK / OKA)
 - Scans next 90 days
 - Displays in TWD
 - Multi-source aggregation (Amadeus / Travelpayouts / Skyscanner / Kiwi / fallback crawler)

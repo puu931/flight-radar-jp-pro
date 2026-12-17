@@ -23,6 +23,16 @@ from app.sources.google_flights import GoogleFlightsSource, SAMPLE_OFFSETS
 from sqlalchemy import delete
 
 
+def config_with_hokkaido_fixture() -> AppConfig:
+    cfg = AppConfig.load(CONFIG_PATH)
+    cfg.routes.append(Route(
+        origin="TPE", destination="CTS", max_price=10_000,
+        max_round_trip=20_000, airlines=["BR", "JX"],
+        stay_days=[5, 6, 7], alert_below=20_000, top_n_alerts=10,
+    ))
+    return cfg
+
+
 def flight(direction: str, departure: date, price: float, airline: str = "BR") -> Flight:
     origin, destination = ("TPE", "CTS") if direction == "out" else ("CTS", "TPE")
     departure_at = datetime.combine(departure, datetime.min.time()).replace(hour=10)
@@ -61,9 +71,14 @@ class ExactSource:
 
 
 class HokkaidoMonitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        config_patch = patch("app.scanner.get_config", side_effect=config_with_hokkaido_fixture)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+
     def test_rolling_google_return_samples_pair_without_expanding_other_routes(self) -> None:
         today = date.today()
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = config_with_hokkaido_fixture()
         cts = next(r for r in cfg.routes if r.destination == "CTS")
         legacy = next(r for r in cfg.routes if r.destination == "NRT")
         cfg.routes = [cts, legacy]
@@ -128,7 +143,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
         self.assertFalse(route_is_active(route, date(2026, 11, 2)))
 
     def test_expired_route_is_skipped_but_remains_visible_in_summary(self) -> None:
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = config_with_hokkaido_fixture()
         cfg.routes = [
             next(r for r in cfg.routes if (r.origin, r.destination) == ("TPE", "CTS"))
         ]
@@ -189,7 +204,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
             db.add_all([stale_out, stale_in, fresh_out, fresh_in])
 
         rows = build_round_trips(
-            AppConfig.load(CONFIG_PATH),
+            config_with_hokkaido_fixture(),
             fetched_at=scan_started_at,
             today=date(2026, 10, 14),
         )
@@ -257,7 +272,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
         round_trip_notifier.assert_not_called()
 
     def test_dated_required_route_without_compatible_combo_fails_before_notifier(self) -> None:
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = config_with_hokkaido_fixture()
         cts = next(r for r in cfg.routes if (r.origin, r.destination) == ("TPE", "CTS"))
         cts.departure_start = "2026-10-10"
         cts.departure_end = "2026-10-31"
@@ -303,7 +318,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
 
     def test_rolling_required_route_without_matching_dates_reports_no_matches(self) -> None:
         today = date.today()
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = config_with_hokkaido_fixture()
         cfg.routes = [r for r in cfg.routes if r.destination == "CTS"]
 
         class SparseSource:
@@ -346,7 +361,7 @@ class HokkaidoMonitorTests(unittest.TestCase):
             self.assertEqual(db.query(RoundTrip).count(), 0)
 
     def test_legacy_offers_with_no_deal_combinations_succeeds(self) -> None:
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = config_with_hokkaido_fixture()
         # Keep only legacy routes: zero qualifying combinations is a
         # legitimate no-deal result, not a source-health failure.
         cfg.routes = [r for r in cfg.routes if not r.alert_below]
@@ -380,18 +395,13 @@ class HokkaidoMonitorTests(unittest.TestCase):
         self.assertEqual(summary["round_trip_alerts_sent"], 0)
         notifier.assert_not_called()
 
-    def test_config_has_requested_monitor(self) -> None:
+    def test_config_excludes_hokkaido_and_preserves_other_routes(self) -> None:
         cfg = AppConfig.load(CONFIG_PATH)
-        route = next(r for r in cfg.routes if (r.origin, r.destination) == ("TPE", "CTS"))
-        self.assertEqual(route.airlines, ["BR", "JX"])
-        self.assertEqual((route.departure_start, route.departure_end),
-                         ("", ""))
+        self.assertEqual(
+            [(r.origin, r.destination) for r in cfg.routes],
+            [("TPE", dest) for dest in ["NRT", "HND", "KIX", "FUK", "OKA"]],
+        )
         self.assertEqual(cfg.search.future_days, 180)
-        self.assertTrue(route_is_active(route, date(2099, 1, 1)))
-        # Stored as return-date gaps (nights): 5/6/7 = 6/7/8 calendar days.
-        self.assertEqual(route.stay_days, [5, 6, 7])
-        self.assertEqual(route.alert_below, 20_000)
-        self.assertEqual(route.top_n_alerts, 10)
 
     def test_dated_search_bypasses_source_sampling(self) -> None:
         source = ExactSource()
