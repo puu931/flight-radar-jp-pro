@@ -16,6 +16,7 @@ on:
         options:
           - ubuntu-22.04
           - macos-26
+          - windows-2025
         default: ubuntu-22.04
 
 permissions:
@@ -23,7 +24,12 @@ permissions:
 
 jobs:
   diagnostic:
-    runs-on: ${{ inputs.request_diagnostic_runner == 'macos-26' && 'macos-26' || 'ubuntu-22.04' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+    runs-on: ${{ inputs.request_diagnostic_runner == 'windows-2025' && 'windows-2025' || inputs.request_diagnostic_runner == 'macos-26' && 'macos-26' || 'ubuntu-22.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6

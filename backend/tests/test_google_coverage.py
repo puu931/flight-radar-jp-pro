@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+import tempfile
+from pathlib import Path
 import unittest
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
-os.environ['DATABASE_URL'] = f'sqlite:////tmp/flight-radar-tests-{os.getpid()}.db'
+TEST_DB_PATH = Path(tempfile.gettempdir()) / f"flight-radar-tests-{os.getpid()}.db"
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH.as_posix()}"
 os.environ['FLIGHT_SOURCES'] = 'mock'
 
 from app.config import AppConfig, CONFIG_PATH

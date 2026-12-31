@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+from pathlib import Path
 import unittest
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
@@ -8,7 +10,8 @@ from unittest.mock import patch
 
 # Force every direct unittest invocation onto an isolated database before any
 # app module imports create the SQLAlchemy engine. Never inherit DATABASE_URL.
-os.environ["DATABASE_URL"] = f"sqlite:////tmp/flight-radar-tests-{os.getpid()}.db"
+TEST_DB_PATH = Path(tempfile.gettempdir()) / f"flight-radar-tests-{os.getpid()}.db"
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH.as_posix()}"
 os.environ["FLIGHT_SOURCES"] = "mock"
 
 from app.config import AppConfig, CONFIG_PATH, Route, route_is_active
