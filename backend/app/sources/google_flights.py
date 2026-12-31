@@ -211,12 +211,15 @@ def _parse_ssr_offers(html: str, origin: str, destination: str, day: date, url: 
     for node in document.css("script,style"):
         node.decompose()
     body = document.body.text(separator="\n") if document.body else ""
-    if any(marker in body.lower() for marker in ("unusual traffic", "不是機器人", "驗證您是人類")):
+    title = document.css_first("title")
+    title_text = title.text().strip() if title else ""
+    verifying = any(re.fullmatch(r"verifying\s*(?:\.{3}|…)", text.strip(), re.IGNORECASE)
+                    for text in (title_text, *body.splitlines()))
+    if verifying or any(marker in body.lower() for marker in ("unusual traffic", "不是機器人", "驗證您是人類")):
         raise GoogleFlightsFetchError("verification_page")
     controls = [node.attributes.get("aria-label", "") for node in document.css("input[aria-label]")]
     cards = document.css('[aria-label*="新台幣"][aria-label*="搭乘"]')
     if not _valid_search_state(body, origin, destination, day, controls):
-        title = document.css_first("title")
         details = {
             "title": title.text()[:200] if title else "",
             "controls": [label[:200] for label in controls[:8]],

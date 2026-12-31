@@ -187,3 +187,28 @@ class GoogleSourceSSRTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(diagnostics),1)
         self.assertEqual(len(summaries),2)
         self.assertFalse(json.loads(diagnostics[0].args[-1])['checks']['currency_twd'])
+
+    async def test_verifying_title_or_body_stops_after_one_get_even_when_next_response_is_valid(self):
+        from unittest.mock import AsyncMock,patch
+        from app.sources.google_flights import GoogleFlightsFetchError
+        fixture=(Path(__file__).parent/'fixtures/google_verification.html').read_text()
+        variants=[fixture,fixture.replace('Verifying...','  vErIfYiNg…  '),
+                  fixture.replace('<title>Verifying...</title>','<title>Google 航班/機票</title>'),
+                  fixture.replace('<title>Verifying...</title>','<title>Google 航班/機票</title>').replace('Verifying...','Verifying…')]
+        for html in variants:
+            with self.subTest(html=html):
+                self.client.get.reset_mock()
+                self.client.get.side_effect=[self.response(html),self.response()]
+                with patch('app.sources.google_flights.asyncio.sleep',new_callable=AsyncMock) as sleep:
+                    with self.assertRaisesRegex(GoogleFlightsFetchError,'verification_page') as caught:
+                        await self.source._scrape_async('TPE','NRT',DAY)
+                self.assertFalse(caught.exception.retryable)
+                self.client.get.assert_called_once()
+                sleep.assert_not_awaited()
+
+    async def test_normal_flight_page_with_captcha_script_text_is_not_classified_as_verification(self):
+        html=self.fixture.replace('</head>','<script>const captcha="Verifying...";</script></head>')
+        self.client.get.return_value=self.response(html)
+        offers=await self.source._scrape_async('TPE','NRT',DAY)
+        self.assertEqual([o.price_twd for o in offers],[14834.0])
+        self.client.get.assert_called_once()
