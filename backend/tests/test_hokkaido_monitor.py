@@ -72,6 +72,9 @@ class ExactSource:
 
 class HokkaidoMonitorTests(unittest.TestCase):
     def setUp(self) -> None:
+        env_patch = patch("app.scanner.get_env", return_value=SimpleNamespace(sources=["mock"]))
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         config_patch = patch("app.scanner.get_config", side_effect=config_with_hokkaido_fixture)
         config_patch.start()
         self.addCleanup(config_patch.stop)

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import json
 from collections import Counter
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import delete
 
-from .config import AppConfig, Route, get_config, route_is_active
+from .config import AppConfig, Route, get_config, get_env, route_is_active
 from .db import session_scope
 from .filters import passes_filters
 from .models import Flight, PriceHistory
@@ -26,6 +27,37 @@ log = logging.getLogger(__name__)
 
 class ScanHealthError(RuntimeError):
     """The scan ran, but did not produce data safe enough to notify from."""
+
+
+def google_quote_coverage_missing(
+    routes: list[dict], *, round_trip: bool, configured_sources: list[str],
+    expected_active_routes: list[str],
+) -> list[dict]:
+    """Report every missing filtered Google leg when Google was requested."""
+    if "google_flights" not in configured_sources:
+        return []
+    missing = []
+    expected = list(dict.fromkeys(expected_active_routes))
+    active_counts = Counter(route["route"] for route in routes if route["active"])
+    for route_id in expected:
+        count = active_counts[route_id]
+        if count != 1:
+            missing.append({"route": route_id, "count": count,
+                            "reason": "missing_active_summary" if count == 0
+                            else "duplicate_active_summary"})
+    for route_id, count in active_counts.items():
+        if route_id not in expected:
+            missing.append({"route": route_id, "count": count,
+                            "reason": "unexpected_active_summary"})
+    for route in routes:
+        if (not route["active"] or route["route"] not in expected
+                or active_counts[route["route"]] != 1):
+            continue
+        for leg in ("out", "in") if round_trip else ("out",):
+            count = route.get(f"{leg}_offers_by_source", {}).get("google_flights", 0)
+            if count < 1:
+                missing.append({"route": route["route"], "leg": leg, "count": count})
+    return missing
 
 
 def notifications_are_safe(requested: bool, sources: list[str]) -> bool:
@@ -217,6 +249,18 @@ def scan_all(notify: bool = True, *, today: date | None = None) -> dict:
         summary["alerts_sent"] += sent
 
     summary["total_offers"] = len(all_offers)
+    missing_google_legs = google_quote_coverage_missing(
+        summary["routes"], round_trip=is_round_trip, configured_sources=get_env().sources,
+        expected_active_routes=[f"{route.origin}-{route.destination}" for route in cfg.routes
+                                if route_is_active(route, scan_date)],
+    )
+    if missing_google_legs:
+        log.error("google_quote_coverage_incomplete missing=%s routes=%s",
+                  missing_google_legs, summary["routes"])
+        raise ScanHealthError(
+            "google_quote_coverage_incomplete: "
+            + json.dumps(missing_google_legs, ensure_ascii=False, sort_keys=True)
+        )
     active_routes = [route for route in cfg.routes if route_is_active(route, scan_date)]
     if active_routes and summary["total_offers"] <= 0:
         raise ScanHealthError("scan returned no flight offers")
