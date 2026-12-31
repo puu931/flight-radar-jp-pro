@@ -26,13 +26,13 @@ on:
         type: choice
         options:
           - ubuntu-22.04
-          - macos-15
+          - macos-26
         default: ubuntu-22.04
 
 jobs:
   scan:
     # Normal scans always use Ubuntu; diagnostics may select one fixed standard Mac.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.request_diagnostic && inputs.request_diagnostic_runner == 'macos-15' && 'macos-15' || 'ubuntu-22.04' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.request_diagnostic && inputs.request_diagnostic_runner == 'macos-26' && 'macos-26' || 'ubuntu-22.04' }}
     # Bound complete source scans, including sparse Google SSR searches.
     timeout-minutes: 40
     steps:
