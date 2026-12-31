@@ -21,11 +21,18 @@ on:
           - base
           - search
         default: base
+      request_diagnostic_runner:
+        description: Standard runner for the diagnostic only
+        type: choice
+        options:
+          - ubuntu-22.04
+          - macos-15
+        default: ubuntu-22.04
 
 jobs:
   scan:
-    # Keep the scan on a stable Ubuntu image.
-    runs-on: ubuntu-22.04
+    # Normal scans always use Ubuntu; diagnostics may select one fixed standard Mac.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.request_diagnostic && inputs.request_diagnostic_runner == 'macos-15' && 'macos-15' || 'ubuntu-22.04' }}
     # Bound complete source scans, including sparse Google SSR searches.
     timeout-minutes: 40
     steps:

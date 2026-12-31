@@ -81,3 +81,11 @@ class GoogleRequestProbeIntegrityTests(unittest.TestCase):
         for endpoint in ('https://example.com','https://www.google.com/travel/flights','/search','SEARCH',''):
             with self.assertRaisesRegex(ValueError,'Unsupported diagnostic endpoint'):
                 probe.build_cases(date(2027,1,30),endpoint=endpoint)
+
+    def test_runtime_metadata_contains_only_public_platform_and_python_version(self):
+        from unittest.mock import patch
+        with patch.object(probe.platform,'system',return_value='Darwin'), \
+             patch.object(probe.platform,'machine',return_value='arm64'), \
+             patch.object(probe.platform,'python_version',return_value='3.11.15'):
+            self.assertEqual(probe.runtime_metadata(),{
+                'system':'Darwin','machine':'arm64','python_version':'3.11.15'})

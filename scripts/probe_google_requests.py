@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import platform
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -142,6 +143,11 @@ def run_case(client, case: ProbeCase, day: date) -> dict:
     return result
 
 
+def runtime_metadata() -> dict[str, str]:
+    return {"system": platform.system(), "machine": platform.machine(),
+            "python_version": platform.python_version()}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
@@ -159,7 +165,7 @@ def main() -> None:
                         headers={"Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"})
         results = [run_case(client, case, day) for case in cases]
     validate_case_results(results)
-    print(json.dumps({"diagnostic_only": True, "dry_run": args.dry_run, "endpoint": args.endpoint,
+    print(json.dumps({"diagnostic_only": True, "dry_run": args.dry_run, "endpoint": args.endpoint, "runtime": runtime_metadata(),
                       "route": "TPE-NRT", "date": day.isoformat(), "case_integrity": True,
                       "results": results}, ensure_ascii=False, sort_keys=True))
 

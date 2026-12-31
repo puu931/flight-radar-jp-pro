@@ -10,13 +10,20 @@ on:
           - base
           - search
         default: base
+      request_diagnostic_runner:
+        description: Standard runner for the diagnostic only
+        type: choice
+        options:
+          - ubuntu-22.04
+          - macos-15
+        default: ubuntu-22.04
 
 permissions:
   contents: read
 
 jobs:
   diagnostic:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ inputs.request_diagnostic_runner == 'macos-15' && 'macos-15' || 'ubuntu-22.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
