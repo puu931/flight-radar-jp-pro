@@ -1,0 +1,27 @@
+name: Google Source Request Diagnostic
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run backend unit tests
+        env:
+          DATABASE_URL: sqlite:////tmp/flight-radar-diagnostic-tests.db
+          FLIGHT_SOURCES: mock
+        run: PYTHONPATH=backend python -m unittest discover -s backend/tests -v
+      - name: Diagnose eight Google request representations
+        run: python scripts/probe_google_requests.py
