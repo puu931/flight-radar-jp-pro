@@ -14,10 +14,12 @@ Reality-check before reading further:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from .base import FlightOffer, FlightSource
 
@@ -51,10 +53,81 @@ AIRLINE_NAME_TO_CODE = {
 SAMPLE_OFFSETS = [7, 30, 60, 90, 120, 150, 180]
 
 # Even the cheapest direct one-way TPE↔JP fare clears NT$5,000 in practice.
-# Anything below this is the regex grabbing the wrong "新台幣" fragment
-# (savings amount, miles equivalent, etc.) — drop with a WARN so a future
-# Google layout change is loud, not silent.
+# Anything below this may be a savings/miles fragment rather than the fare;
+# reject it even if the rest of the card looks valid.
 MIN_REALISTIC_TWD = 3000
+
+
+# Airport identity must come from the rendered search and card, not city names.
+AIRPORT_NAMES = {
+    "TPE": ("臺灣桃園國際機場", "台灣桃園國際機場"),
+    "TSA": ("臺北松山機場", "台北松山機場", "松山機場"),
+    "NRT": ("成田國際機場",), "HND": ("羽田機場", "東京國際機場", "東京國際機場(羽田機場)"),
+    "KIX": ("關西國際機場",), "FUK": ("福岡機場",), "OKA": ("那霸機場",),
+    "CTS": ("新千歲機場",),
+}
+
+
+def _build_search_url(origin: str, destination: str, day: date) -> str:
+    """Encode SearchParams: one leg (3), one-way (19=2), adult (8=1), economy (9=1).
+
+    Wire schema: nickvanw/flights proto/flights.proto. Airport IDs use Place field 2;
+    flight date is field 2, origin 13 and destination 14. No natural-language q.
+    """
+    if origin not in AIRPORT_NAMES or destination not in AIRPORT_NAMES:
+        raise ValueError("Unsupported airport")
+    def field(number: int, value: bytes) -> bytes:
+        return bytes([number * 8 + 2, len(value)]) + value
+    leg = (field(2, day.isoformat().encode())
+           + field(13, field(2, origin.encode()))
+           + field(14, field(2, destination.encode())))
+    payload = field(3, leg) + bytes([72, 1, 64, 1, 152, 1, 2])
+    token = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    return f"https://www.google.com/travel/flights/search?tfs={token}&hl=zh-TW&curr=TWD"
+
+
+def _valid_search_state(body: str, origin: str, destination: str, day: date, controls: list[str]) -> bool:
+    # Full year comes from Google's rendered price-tracking search description.
+    # City labels alone cannot distinguish NRT from HND.
+    return bool(
+        "單程" in body and "經濟艙" in body and "搜尋結果" in body and "幣別TWD" in re.sub(r"\s+", "", body)
+        and any(re.fullmatch(rf"從哪裡出發？ .* {origin}", label) for label in controls)
+        and any(re.fullmatch(rf"要去哪裡？ .* {destination}", label) for label in controls)
+        and re.search(rf"追蹤從[^\n]*{day.isoformat()}出發的票價", body)
+    )
+
+
+def _validated_card(label: str, origin: str, destination: str, day: date) -> Optional[dict]:
+    parsed = _parse_aria_label(label, day)
+    if not parsed or parsed["price"] < MIN_REALISTIC_TWD or not parsed["direct"]:
+        return None
+    # Anchor both dates and airport identities to the departure/arrival sentences.
+    pattern = (r"(?P<m>\d+)月\s*(?P<d>\d+)\s*"
+               r"(?P<t>(?:凌晨|清晨|早上|上午|中午|下午|晚上)?\s*\d{1,2}:\d{2})")
+    dep = re.search(pattern + r"\s*於(?P<a>[^，。]+)出發", label)
+    arr = re.search(pattern + r"\s*抵達(?P<a>[^。]+)\。", label)
+    if not dep or not arr:
+        return None
+    if dep['a'] not in AIRPORT_NAMES[origin] or arr['a'] not in AIRPORT_NAMES[destination]:
+        return None
+    if (int(dep['m']), int(dep['d'])) != (day.month, day.day):
+        return None
+    # Arrival may cross a month/year, but direct Taiwan/Japan flights cannot take >1 day.
+    arrival_day = next((day + timedelta(days=n) for n in (0, 1)
+                        if ((day + timedelta(days=n)).month, (day + timedelta(days=n)).day)
+                        == (int(arr['m']), int(arr['d']))), None)
+    if arrival_day is None:
+        return None
+    departure = datetime.combine(day, parsed['dep_time'])
+    arrival = datetime.combine(arrival_day, parsed['arr_time'])
+    dep_zone = ZoneInfo('Asia/Taipei' if origin in ('TPE', 'TSA') else 'Asia/Tokyo')
+    arr_zone = ZoneInfo('Asia/Taipei' if destination in ('TPE', 'TSA') else 'Asia/Tokyo')
+    elapsed = (arrival.replace(tzinfo=arr_zone).timestamp()
+               - departure.replace(tzinfo=dep_zone).timestamp()) / 60
+    if not 0 < elapsed <= 600 or elapsed != parsed['duration']:
+        return None
+    parsed.update(departure_at=departure, arrival_at=arrival)
+    return parsed
 
 
 def _parse_zh_time(s: str) -> Optional[time]:
@@ -95,7 +168,7 @@ def _parse_aria_label(label: str, dep_date: date) -> Optional[dict]:
     # Anchor on "新台幣起" — the main fare line always has the 起 suffix.
     # Plain "新台幣" can appear in savings/miles fragments that produce
     # absurdly low prices like NT$317.
-    price_m = re.search(r"([\d,]+)\s*新台幣\s*起", label)
+    price_m = re.match(r"^([\d,]+)\s*新台幣\s*起[。.]", label)
     airline_m = re.search(r"搭乘([^的]+?)的", label)
     direct = "直達" in label
     dep_time_m = re.search(r"(?:^|\s|，)((?:凌晨|清晨|早上|上午|中午|下午|晚上)?\s*\d{1,2}:\d{2})\s*於", label)
@@ -185,10 +258,7 @@ class GoogleFlightsSource(FlightSource):
     ) -> list[FlightOffer]:
         from playwright.async_api import async_playwright
 
-        url = (
-            "https://www.google.com/travel/flights?hl=zh-TW&curr=TWD"
-            f"&q=Flights%20to%20{destination}%20from%20{origin}%20on%20{dep_date.isoformat()}%20one%20way%20nonstop"
-        )
+        url = _build_search_url(origin, destination, dep_date)
         offers: list[FlightOffer] = []
         async with async_playwright() as p:
             browser = await p.chromium.launch(
@@ -210,57 +280,30 @@ class GoogleFlightsSource(FlightSource):
             page = await ctx.new_page()
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                await page.wait_for_timeout(8000)
-                # Best-effort: expand "其他航班"
-                try:
-                    btns = await page.query_selector_all("button")
-                    for b in btns:
-                        txt = (await b.inner_text() or "").strip()
-                        if "其他航班" in txt or "more flights" in txt.lower():
-                            await b.click()
-                            await page.wait_for_timeout(2500)
-                            break
-                except Exception:
-                    pass
-
-                # Scroll to encourage lazy-loaded cards (Google sometimes gates more
-                # results behind viewport visibility for low-trust clients).
-                cards_locator = page.locator('[aria-label*="航班"]')
-                last_count = 0
-                for _ in range(4):
-                    try:
-                        await page.evaluate("window.scrollBy(0, 800)")
-                    except Exception:
-                        break
-                    await page.wait_for_timeout(1500)
-                    cur = await cards_locator.count()
-                    if cur == last_count:
-                        break
-                    last_count = cur
-
-                cards = cards_locator
+                cards = page.locator('[aria-label*="新台幣"][aria-label*="搭乘"]')
+                # Bounded result readiness. A homepage, challenge or empty response fails closed.
+                await cards.first.wait_for(state="attached", timeout=20000)
+                body = await page.locator('body').inner_text()
+                controls = await page.locator('input[aria-label]').evaluate_all(
+                    '(els)=>els.map(e=>e.getAttribute("aria-label"))')
+                if not _valid_search_state(body, origin, destination, dep_date, controls):
+                    log.warning("Google Flights search state mismatch %s→%s %s", origin, destination, dep_date)
+                    return []
                 n = await cards.count()
                 seen_keys: set[tuple] = set()
                 for i in range(min(n, 100)):
                     label = await cards.nth(i).get_attribute("aria-label") or ""
-                    parsed = _parse_aria_label(label, dep_date)
-                    if not parsed:
+                    card_text = await cards.nth(i).inner_text()
+                    if "商務艙" in card_text or "頭等艙" in card_text:
                         continue
-                    if parsed["price"] < MIN_REALISTIC_TWD:
-                        log.warning(
-                            "Google Flights dropped suspicious price NT$%d on %s→%s: aria=%r",
-                            parsed["price"], origin, destination, label[:300],
-                        )
+                    parsed = _validated_card(label, origin, destination, dep_date)
+                    if not parsed:
                         continue
                     code = AIRLINE_NAME_TO_CODE.get(parsed["airline_name"])
                     if not code:
                         continue
-                    if not parsed["direct"]:
-                        continue
-                    dep_dt = datetime.combine(dep_date, parsed["dep_time"])
-                    arr_dt = datetime.combine(dep_date, parsed["arr_time"])
-                    if arr_dt < dep_dt:
-                        arr_dt += timedelta(days=1)
+                    dep_dt = parsed["departure_at"]
+                    arr_dt = parsed["arrival_at"]
                     # Dedupe within page (each card duplicates aria text in detail row)
                     fp = (code, dep_dt, parsed["price"])
                     if fp in seen_keys:

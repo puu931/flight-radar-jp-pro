@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import delete
@@ -209,6 +210,8 @@ def scan_all(notify: bool = True, *, today: date | None = None) -> dict:
             "skip_reason": None,
             "out_offers": len(out_offers),
             "in_offers": len(in_offers),
+            "out_offers_by_source": dict(Counter(o.source for o in out_offers)),
+            "in_offers_by_source": dict(Counter(o.source for o in in_offers)),
             "single_leg_alerts_sent": sent,
         })
         summary["alerts_sent"] += sent
