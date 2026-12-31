@@ -395,11 +395,12 @@ class HokkaidoMonitorTests(unittest.TestCase):
         self.assertEqual(summary["round_trip_alerts_sent"], 0)
         notifier.assert_not_called()
 
-    def test_config_excludes_hokkaido_and_preserves_other_routes(self) -> None:
+    def test_config_has_exact_five_routes_with_songshan_haneda(self) -> None:
         cfg = AppConfig.load(CONFIG_PATH)
         self.assertEqual(
             [(r.origin, r.destination) for r in cfg.routes],
-            [("TPE", dest) for dest in ["NRT", "HND", "KIX", "FUK", "OKA"]],
+            [("TPE", "NRT"), ("TSA", "HND"), ("TPE", "KIX"),
+             ("TPE", "FUK"), ("TPE", "OKA")],
         )
         self.assertEqual(cfg.search.future_days, 180)
 

@@ -74,6 +74,8 @@ Database
 ## ⚙️ Configuration
 
 See `config.yaml` for routes, airlines, filters, and search window.
+The five configured routes are TPE–NRT, TSA–HND, TPE–KIX, TPE–FUK, and TPE–OKA;
+Haneda monitoring uses Taipei Songshan (TSA), including the HND–TSA return leg.
 
 Routes may override the global airline and stay-length filters. A route can
 also set an exact `departure_start`/`departure_end`, an `alert_below`

@@ -13,7 +13,7 @@ routes:
     destination: NRT
     max_price: 10000
     max_round_trip: 19000   # floor 16,627 + 15%
-  - origin: TPE
+  - origin: TSA
     destination: HND
     max_price: 11500
     max_round_trip: 22500   # floor 19,649 + 15%
