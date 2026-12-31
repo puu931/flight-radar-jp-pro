@@ -10,9 +10,9 @@ on:
 
 jobs:
   scan:
-    # Playwright 1.48 supports Ubuntu 22.04; avoid ubuntu-latest image migrations.
+    # Keep the scan on a stable Ubuntu image.
     runs-on: ubuntu-22.04
-    # Exact-date CTS monitoring adds dozens of browser-backed searches per run.
+    # Bound complete source scans, including sparse Google SSR searches.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
@@ -65,21 +65,6 @@ jobs:
           DATABASE_URL: sqlite:////tmp/flight-radar-tests.db
           FLIGHT_SOURCES: mock
         run: PYTHONPATH=backend python -m unittest discover -s backend/tests -v
-
-      - name: Install Playwright browsers
-        timeout-minutes: 8
-        run: |
-          for attempt in 1 2 3; do
-            if python -m playwright install --with-deps chromium; then
-              exit 0
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Playwright installation failed after 3 attempts"
-              exit 1
-            fi
-            echo "Playwright installation failed; retrying in 10 seconds (attempt $attempt/3)"
-            sleep 10
-          done
 
       - name: Run scan
         env:

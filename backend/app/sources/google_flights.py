@@ -1,15 +1,9 @@
-"""Google Flights scraper via Playwright.
+"""Google Flights quotes from Google's server-rendered search HTML.
 
-Reality-check before reading further:
-- Google Flights aggressively rotates anti-bot challenges. This scraper uses
-  manual stealth tweaks and real-Chrome user-agent. As of 2026-05 it works
-  from a residential IP (your Mac); from datacenter IPs (GitHub Actions) the
-  block rate is much higher.
-- Each (route, date) takes ~10-15s. We sample a subset of days per route
-  rather than scanning all 90.
-- Selectors rely on Chinese aria-labels (locale=zh-TW). If Google flips the
-  locale or the page structure, parsing falls back to returning [].
-- Dedicated to BR/JX prices — Travelpayouts already covers CI well.
+The direct HTTP client keeps one normal cookie session per source instance.
+Airport/date/currency state and every fare card are validated before offers are
+returned. Direct SSR parsing avoids dependence on browser hydration, which was
+unreliable in our live probes.
 """
 from __future__ import annotations
 
@@ -48,8 +42,8 @@ AIRLINE_NAME_TO_CODE = {
 }
 
 # Days-from-today to sample. 7 points evenly across the 180-day window
-# (scan time scales linearly with sample count; staying at 7 keeps each
-# full scan around ~14min, well under GH Actions' 25min timeout).
+# (scan request count scales linearly with sample count; keep the configured
+# sparse schedule when changing the transport).
 SAMPLE_OFFSETS = [7, 30, 60, 90, 120, 150, 180]
 
 # Even the cheapest direct one-way TPE↔JP fare clears NT$5,000 in practice.
@@ -83,7 +77,7 @@ def _build_search_url(origin: str, destination: str, day: date) -> str:
            + field(14, field(2, destination.encode())))
     payload = field(3, leg) + bytes([72, 1, 64, 1, 152, 1, 2])
     token = base64.urlsafe_b64encode(payload).decode().rstrip("=")
-    return f"https://www.google.com/travel/flights/search?tfs={token}&hl=zh-TW&curr=TWD"
+    return f"https://www.google.com/travel/flights?tfs={token}&hl=zh-TW&curr=TWD"
 
 
 def _valid_search_state(body: str, origin: str, destination: str, day: date, controls: list[str]) -> bool:
@@ -192,11 +186,73 @@ def _parse_aria_label(label: str, dep_date: date) -> Optional[dict]:
     }
 
 
+class GoogleFlightsFetchError(RuntimeError):
+    """A Google response could not establish trustworthy quote coverage."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _parse_ssr_offers(html: str, origin: str, destination: str, day: date, url: str) -> list[FlightOffer]:
+    from selectolax.lexbor import LexborHTMLParser
+
+    document = LexborHTMLParser(html)
+    for node in document.css("script,style"):
+        node.decompose()
+    body = document.body.text(separator="\n") if document.body else ""
+    if any(marker in body.lower() for marker in ("unusual traffic", "不是機器人", "驗證您是人類")):
+        raise GoogleFlightsFetchError("verification_page")
+    controls = [node.attributes.get("aria-label", "") for node in document.css("input[aria-label]")]
+    if not _valid_search_state(body, origin, destination, day, controls):
+        raise GoogleFlightsFetchError(
+            "search_state_mismatch", retryable=not controls or "系統發生錯誤" in body,
+        )
+    cards = document.css('[aria-label*="新台幣"][aria-label*="搭乘"]')
+    if not cards:
+        raise GoogleFlightsFetchError("quote_cards_missing", retryable=True)
+    offers = []
+    seen = set()
+    for card in cards[:200]:
+        label = card.attributes.get("aria-label", "")
+        # A hidden aria div often has no text. Cabin alternatives live beside it
+        # inside the flight's own list item; never inspect the entire list/page.
+        item = card
+        while item is not None and item.tag not in ("li", "ul", "body"):
+            if item.attributes.get("role") == "listitem":
+                break
+            item = item.parent
+        if item is None or (item.tag != "li" and item.attributes.get("role") != "listitem"):
+            continue
+        card_text = item.text(separator=" ")
+        if any(cabin in label or cabin in card_text for cabin in ("商務艙", "頭等艙")):
+            continue
+        parsed = _validated_card(label, origin, destination, day)
+        if not parsed:
+            continue
+        code = AIRLINE_NAME_TO_CODE.get(parsed["airline_name"])
+        if not code:
+            continue
+        fingerprint = (code, parsed["departure_at"], parsed["price"])
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        offers.append(FlightOffer(
+            source="google_flights", airline=code, flight_number=code,
+            origin=origin, destination=destination,
+            departure_at=parsed["departure_at"], arrival_at=parsed["arrival_at"],
+            duration_minutes=parsed["duration"], stops=0, price_twd=float(parsed["price"]),
+            currency="TWD", baggage_included=False, fare_class="economy", deep_link=url,
+        ))
+    return offers
+
+
 class GoogleFlightsSource(FlightSource):
     name = "google_flights"
 
     def __init__(self) -> None:
         self._cache: dict[tuple[str, str, str], list[FlightOffer]] = {}
+        self._client = None
 
     def search(
         self,
@@ -250,82 +306,46 @@ class GoogleFlightsSource(FlightSource):
         self._cache[key] = offers
         return offers
 
-    async def _scrape_async(
-        self,
-        origin: str,
-        destination: str,
-        dep_date: date,
-    ) -> list[FlightOffer]:
-        from playwright.async_api import async_playwright
+    def _get_client(self):
+        if self._client is None:
+            from primp import Client
 
+            self._client = Client(
+                impersonate="chrome_145", impersonate_os="macos", referer=True,
+                cookie_store=True, proxy=None, timeout=30, connect_timeout=15,
+                headers={"Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"},
+            )
+        return self._client
+
+    async def _scrape_async(
+        self, origin: str, destination: str, dep_date: date,
+    ) -> list[FlightOffer]:
+        # Retain the async entry point used by sparse/exact-date searches. HTTP
+        # itself is synchronous; no browser or event-loop-dependent client exists.
         url = _build_search_url(origin, destination, dep_date)
-        offers: list[FlightOffer] = []
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            ctx = await browser.new_context(
-                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-                locale="zh-TW",
-                timezone_id="Asia/Taipei",
-                viewport={"width": 1440, "height": 900},
-                extra_http_headers={"Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"},
-            )
-            await ctx.add_init_script(
-                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-                "Object.defineProperty(navigator,'languages',{get:()=>['zh-TW','zh','en']});"
-            )
-            page = await ctx.new_page()
+        for attempt in range(2):
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                cards = page.locator('[aria-label*="新台幣"][aria-label*="搭乘"]')
-                # Bounded result readiness. A homepage, challenge or empty response fails closed.
-                await cards.first.wait_for(state="attached", timeout=20000)
-                body = await page.locator('body').inner_text()
-                controls = await page.locator('input[aria-label]').evaluate_all(
-                    '(els)=>els.map(e=>e.getAttribute("aria-label"))')
-                if not _valid_search_state(body, origin, destination, dep_date, controls):
-                    log.warning("Google Flights search state mismatch %s→%s %s", origin, destination, dep_date)
-                    return []
-                n = await cards.count()
-                seen_keys: set[tuple] = set()
-                for i in range(min(n, 100)):
-                    label = await cards.nth(i).get_attribute("aria-label") or ""
-                    card_text = await cards.nth(i).inner_text()
-                    if "商務艙" in card_text or "頭等艙" in card_text:
-                        continue
-                    parsed = _validated_card(label, origin, destination, dep_date)
-                    if not parsed:
-                        continue
-                    code = AIRLINE_NAME_TO_CODE.get(parsed["airline_name"])
-                    if not code:
-                        continue
-                    dep_dt = parsed["departure_at"]
-                    arr_dt = parsed["arrival_at"]
-                    # Dedupe within page (each card duplicates aria text in detail row)
-                    fp = (code, dep_dt, parsed["price"])
-                    if fp in seen_keys:
-                        continue
-                    seen_keys.add(fp)
-                    offers.append(FlightOffer(
-                        source=self.name,
-                        airline=code,
-                        flight_number=code,  # Google Flights aria doesn't expose flight #
-                        origin=origin,
-                        destination=destination,
-                        departure_at=dep_dt,
-                        arrival_at=arr_dt,
-                        duration_minutes=parsed["duration"],
-                        stops=0,
-                        price_twd=float(parsed["price"]),
-                        currency="TWD",
-                        baggage_included=False,
-                        fare_class="economy",
-                        deep_link=url,
-                    ))
-            finally:
-                await browser.close()
-        log.info("Google Flights %s→%s %s: %d offers", origin, destination, dep_date, len(offers))
-        return offers
+                try:
+                    response = self._get_client().get(url)
+                except Exception as error:
+                    raise GoogleFlightsFetchError("transport_error", retryable=True) from error
+                status = response.status_code
+                if status != 200:
+                    raise GoogleFlightsFetchError(
+                        f"http_status_{status}", retryable=status in (500, 502, 503, 504),
+                    )
+                if any(path in str(response.url) for path in ("/sorry/", "/sgsync")):
+                    raise GoogleFlightsFetchError("verification_page")
+                offers = _parse_ssr_offers(response.text, origin, destination, dep_date, url)
+                log.info("Google Flights SSR %s→%s %s: %d offers",
+                         origin, destination, dep_date, len(offers))
+                return offers
+            except GoogleFlightsFetchError as error:
+                log.warning("Google Flights SSR %s→%s %s attempt=%d/2: %s",
+                            origin, destination, dep_date, attempt + 1, error)
+                if not error.retryable or attempt == 1:
+                    raise
+                # One ordinary retry for transient transport/server/empty SSR.
+                # No cookie reset, proxy, verification bypass, or unlimited retry.
+                await asyncio.sleep(1)
+        raise GoogleFlightsFetchError("retry_limit_reached")

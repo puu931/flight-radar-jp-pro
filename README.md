@@ -81,7 +81,8 @@ Routes may override the global airline and stay-length filters. A route can
 also set an exact `departure_start`/`departure_end`, an `alert_below`
 round-trip threshold, and route-specific `top_n_alerts`. Dated routes scan
 every configured date (including Google Flights); broad routes retain the
-normal sampling strategy.
+normal sampling strategy. Google Flights reads server-rendered quotes directly
+from Google; the backend does not require a browser installation.
 
 Live notifications require real data sources such as
 `FLIGHT_SOURCES=travelpayouts,google_flights`. GitHub Actions validates its
@@ -183,7 +184,7 @@ run manually; a second run on the same UTC date exits without another commit.
 
 ## 🧩 Tech Stack
 
-Python (FastAPI) · Next.js 14 · SQLite → Postgres · Telegram Bot API · GitHub Actions · Playwright
+Python (FastAPI) · Next.js 14 · SQLite → Postgres · Telegram Bot API · GitHub Actions · primp / selectolax
 
 ## 📌 Goal
 

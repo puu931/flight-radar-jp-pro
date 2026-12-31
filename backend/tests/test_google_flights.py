@@ -50,22 +50,96 @@ class GoogleFlightsTests(unittest.TestCase):
         self.assertEqual(parsed['arrival_at'].date(),date(2027,1,1))
         self.assertIsNone(_validated_card(label.replace('3 小時','4 小時'),'TPE','NRT',date(2026,12,31)))
 
-class GoogleSourcePageTests(unittest.IsolatedAsyncioTestCase):
-    async def test_source_rejects_homepage_even_with_quote_labels(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock, patch
+class GoogleSourceSSRTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
         from app.sources.google_flights import GoogleFlightsSource
-        cards = MagicMock()
-        cards.first.wait_for = AsyncMock()
-        body = SimpleNamespace(inner_text=AsyncMock(return_value='Google 航班 TPE NRT'))
-        inputs = SimpleNamespace(evaluate_all=AsyncMock(return_value=CONTROLS))
-        page = SimpleNamespace(goto=AsyncMock(), locator=MagicMock(side_effect=[cards,body,inputs]))
-        context = SimpleNamespace(add_init_script=AsyncMock(),new_page=AsyncMock(return_value=page))
-        browser = SimpleNamespace(new_context=AsyncMock(return_value=context),close=AsyncMock())
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
-        manager=MagicMock()
-        manager.__aenter__=AsyncMock(return_value=playwright)
-        manager.__aexit__=AsyncMock(return_value=False)
-        with patch('playwright.async_api.async_playwright',return_value=manager):
-            self.assertEqual(await GoogleFlightsSource()._scrape_async('TPE','NRT',DAY),[])
-        browser.close.assert_awaited_once()
+        from unittest.mock import Mock
+        self.source=GoogleFlightsSource()
+        self.client=Mock()
+        self.source._client=self.client
+        self.fixture=(Path(__file__).parent/'fixtures/google_ssr_tpe-nrt.html').read_text()
+
+    def response(self,html=None,status=200,url='https://www.google.com/travel/flights'):
+        from types import SimpleNamespace
+        return SimpleNamespace(text=self.fixture if html is None else html,status_code=status,url=url)
+
+    async def test_public_ssr_validates_positive_deduplicates_and_rejects_business_alternatives(self):
+        self.client.get.return_value=self.response()
+        offers=await self.source._scrape_async('TPE','NRT',DAY)
+        self.assertEqual([(o.airline,o.price_twd) for o in offers],[('BR',14834.0)])
+        self.assertEqual(offers[0].departure_at.isoformat(),'2027-01-30T15:20:00')
+        self.assertEqual(offers[0].arrival_at.isoformat(),'2027-01-30T19:20:00')
+        self.assertEqual(offers[0].currency,'TWD')
+        self.assertEqual(offers[0].duration_minutes,180)
+        self.client.get.assert_called_once()
+
+    async def test_cabin_marker_on_nearest_li_rejects_empty_aria_div_without_tainting_other_cards(self):
+        # Keep the real list-item cabin text, remove the redundant aria marker.
+        import re
+        html=re.sub(r'(aria-label="[^"]*)商務艙',r'\1',self.fixture)
+        self.client.get.return_value=self.response(html)
+        offers=await self.source._scrape_async('TPE','NRT',DAY)
+        self.assertEqual([o.price_twd for o in offers],[14834.0])
+
+    async def test_songshan_fixture_uses_exact_airport_and_taipei_time_zone(self):
+        html=(Path(__file__).parent/'fixtures/google_ssr_tsa-hnd.html').read_text()
+        self.client.get.return_value=self.response(html)
+        offers=await self.source._scrape_async('TSA','HND',DAY)
+        self.assertEqual([(o.airline,o.price_twd) for o in offers],[('BR',17081.0),('CI',18679.0)])
+        self.assertTrue(all(o.origin=='TSA' and o.destination=='HND' for o in offers))
+        self.assertEqual([o.duration_minutes for o in offers],[170,170])
+
+    async def test_date_currency_airport_and_homepage_mismatches_fail_closed(self):
+        from app.sources.google_flights import GoogleFlightsFetchError
+        for html in [self.fixture.replace('2027-01-30','2026-01-30'),
+                     self.fixture.replace('幣別TWD','幣別USD'),
+                     self.fixture.replace('東京都 NRT','東京都 HND'),
+                     self.fixture.replace('追蹤從臺北市飛往東京都，2027-01-30出發的票價','航班優惠')]:
+            self.client.get.reset_mock()
+            self.client.get.return_value=self.response(html)
+            with self.assertRaisesRegex(GoogleFlightsFetchError,'search_state_mismatch'):
+                await self.source._scrape_async('TPE','NRT',DAY)
+            self.assertEqual(self.client.get.call_count,1)
+
+    async def test_one_transient_retry_can_recover_and_is_bounded(self):
+        from unittest.mock import AsyncMock,patch
+        from app.sources.google_flights import GoogleFlightsFetchError
+        with patch('app.sources.google_flights.asyncio.sleep',new_callable=AsyncMock) as sleep:
+            self.client.get.side_effect=[self.response(status=503),self.response()]
+            self.assertEqual(len(await self.source._scrape_async('TPE','NRT',DAY)),1)
+            self.assertEqual(self.client.get.call_count,2)
+            sleep.assert_awaited_once_with(1)
+        self.client.get.reset_mock()
+        self.client.get.side_effect=RuntimeError('network failed')
+        with patch('app.sources.google_flights.asyncio.sleep',new_callable=AsyncMock):
+            with self.assertRaisesRegex(GoogleFlightsFetchError,'transport_error'):
+                await self.source._scrape_async('TPE','NRT',DAY)
+        self.assertEqual(self.client.get.call_count,2)
+
+    async def test_http_failures_and_verification_do_not_trigger_bypass_or_retry(self):
+        from app.sources.google_flights import GoogleFlightsFetchError
+        for response in [self.response(status=403),self.response(status=429),
+                         self.response(url='https://www.google.com/sorry/index'),
+                         self.response(html='<body>unusual traffic</body>')]:
+            self.client.get.reset_mock()
+            self.client.get.return_value=response
+            with self.assertRaises(GoogleFlightsFetchError):
+                await self.source._scrape_async('TPE','NRT',DAY)
+            self.client.get.assert_called_once()
+
+    async def test_empty_ssr_retries_once_then_surfaces_failure(self):
+        from unittest.mock import AsyncMock,patch
+        from app.sources.google_flights import GoogleFlightsFetchError
+        self.client.get.return_value=self.response('<html><body>Google 航班</body></html>')
+        with patch('app.sources.google_flights.asyncio.sleep',new_callable=AsyncMock):
+            with self.assertRaisesRegex(GoogleFlightsFetchError,'search_state_mismatch'):
+                await self.source._scrape_async('TPE','NRT',DAY)
+        self.assertEqual(self.client.get.call_count,2)
+
+    async def test_unexpected_parser_runtime_error_is_not_reported_as_empty_success(self):
+        from unittest.mock import patch
+        self.client.get.return_value=self.response()
+        with patch('app.sources.google_flights._parse_ssr_offers',side_effect=RuntimeError('parser changed')):
+            with self.assertRaisesRegex(RuntimeError,'parser changed'):
+                await self.source._scrape_async('TPE','NRT',DAY)
+        self.client.get.assert_called_once()
