@@ -21,6 +21,7 @@ from app.sources.google_flights import (
 )
 
 BASE_URL = "https://www.google.com/travel/flights"
+ENDPOINTS = {"base": BASE_URL, "search": BASE_URL + "/search"}
 CASE_IDS = (
     "raw-url", "params-unpadded", "params-standard-padded", "params-packed-padded",
     "params-standard-padded-tw", "params-packed-padded-tw",
@@ -52,8 +53,12 @@ def _ui_payload(day: date, page_type: int) -> bytes:
             + bytes([64, 1, 72, 1, 112, 1]) + sentinel + bytes([152, 1, 2]))
 
 
-def build_cases(day: date) -> list[ProbeCase]:
-    original_url = _build_search_url("TPE", "NRT", day)
+def build_cases(day: date, endpoint: str = "base") -> list[ProbeCase]:
+    if endpoint not in ENDPOINTS:
+        raise ValueError("Unsupported diagnostic endpoint; choose base or search")
+    base_url = ENDPOINTS[endpoint]
+    original_query = urlsplit(_build_search_url("TPE", "NRT", day)).query
+    original_url = base_url + "?" + original_query
     token = parse_qs(urlsplit(original_url).query)["tfs"][0]
     original = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
     # fast-flights 3.1.0 Query.params emits packed repeated Passenger field 8.
@@ -68,12 +73,12 @@ def build_cases(day: date) -> list[ProbeCase]:
         return result
     return [
         ProbeCase(CASE_IDS[0], original_url, None, token),
-        ProbeCase(CASE_IDS[1], BASE_URL, params(token), token),
-        ProbeCase(CASE_IDS[2], BASE_URL, params(padded), padded),
-        ProbeCase(CASE_IDS[3], BASE_URL, params(packed_padded), packed_padded),
-        ProbeCase(CASE_IDS[4], BASE_URL, params(padded, taiwan=True), padded),
-        ProbeCase(CASE_IDS[5], BASE_URL, params(packed_padded, taiwan=True), packed_padded),
-        *[ProbeCase(CASE_IDS[5 + page], BASE_URL,
+        ProbeCase(CASE_IDS[1], base_url, params(token), token),
+        ProbeCase(CASE_IDS[2], base_url, params(padded), padded),
+        ProbeCase(CASE_IDS[3], base_url, params(packed_padded), packed_padded),
+        ProbeCase(CASE_IDS[4], base_url, params(padded, taiwan=True), padded),
+        ProbeCase(CASE_IDS[5], base_url, params(packed_padded, taiwan=True), packed_padded),
+        *[ProbeCase(CASE_IDS[5 + page], base_url,
                     params(base64.b64encode(_ui_payload(day, page)).decode()),
                     base64.b64encode(_ui_payload(day, page)).decode()) for page in (1, 2)],
     ]
@@ -93,7 +98,9 @@ def validate_case_results(results: list[dict]) -> None:
 
 def describe_case(case: ProbeCase) -> dict:
     return {
-        "case_id": case.case_id, "send_method": "params" if case.params is not None else "raw-url",
+        "case_id": case.case_id,
+        "endpoint": "search" if urlsplit(case.url).path.endswith("/search") else "base",
+        "send_method": "params" if case.params is not None else "raw-url",
         "sent_tfs_length": len(case.sent_tfs),
         "query_keys": sorted(case.params or parse_qs(urlsplit(case.url).query)),
     }
@@ -124,7 +131,7 @@ def run_case(client, case: ProbeCase, day: date) -> dict:
             result["error"] = "http_status_" + str(response.status_code)
         else:
             try:
-                result["strict_offers"] = len(_parse_ssr_offers(response.text, "TPE", "NRT", day, BASE_URL))
+                result["strict_offers"] = len(_parse_ssr_offers(response.text, "TPE", "NRT", day, urlsplit(case.url)._replace(query="").geturl()))
             except GoogleFlightsFetchError as error:
                 result["error"] = str(error)
                 if error.details is not None:
@@ -138,9 +145,10 @@ def run_case(client, case: ProbeCase, day: date) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--endpoint", choices=tuple(ENDPOINTS), default="base")
     args = parser.parse_args()
     day = date.today() + timedelta(days=30)
-    cases = build_cases(day)
+    cases = build_cases(day, endpoint=args.endpoint)
     validate_case_results([describe_case(case) for case in cases])
     if args.dry_run:
         results = [describe_case(case) for case in cases]
@@ -151,7 +159,7 @@ def main() -> None:
                         headers={"Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"})
         results = [run_case(client, case, day) for case in cases]
     validate_case_results(results)
-    print(json.dumps({"diagnostic_only": True, "dry_run": args.dry_run,
+    print(json.dumps({"diagnostic_only": True, "dry_run": args.dry_run, "endpoint": args.endpoint,
                       "route": "TPE-NRT", "date": day.isoformat(), "case_integrity": True,
                       "results": results}, ensure_ascii=False, sort_keys=True))
 

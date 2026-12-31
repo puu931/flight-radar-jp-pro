@@ -14,6 +14,13 @@ on:
         type: boolean
         required: false
         default: false
+      request_diagnostic_endpoint:
+        description: Fixed Google endpoint for the diagnostic only
+        type: choice
+        options:
+          - base
+          - search
+        default: base
 
 jobs:
   scan:
@@ -76,7 +83,9 @@ jobs:
 
       - name: Diagnose eight Google request representations
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.request_diagnostic }}
-        run: python scripts/probe_google_requests.py
+        env:
+          PROBE_ENDPOINT: ${{ inputs.request_diagnostic_endpoint }}
+        run: python scripts/probe_google_requests.py --endpoint "$PROBE_ENDPOINT"
 
       - name: Run scan
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.request_diagnostic }}

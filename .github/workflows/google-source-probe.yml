@@ -1,7 +1,15 @@
 name: Google Source Request Diagnostic
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      request_diagnostic_endpoint:
+        description: Fixed Google endpoint for the diagnostic only
+        type: choice
+        options:
+          - base
+          - search
+        default: base
 
 permissions:
   contents: read
@@ -24,4 +32,6 @@ jobs:
           FLIGHT_SOURCES: mock
         run: PYTHONPATH=backend python -m unittest discover -s backend/tests -v
       - name: Diagnose eight Google request representations
-        run: python scripts/probe_google_requests.py
+        env:
+          PROBE_ENDPOINT: ${{ inputs.request_diagnostic_endpoint }}
+        run: python scripts/probe_google_requests.py --endpoint "$PROBE_ENDPOINT"

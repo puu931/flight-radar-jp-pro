@@ -54,3 +54,30 @@ class GoogleRequestProbeIntegrityTests(unittest.TestCase):
             probe.validate_case_results(results)
         self.assertIn(probe.CASE_IDS[-1],str(error.exception))
         self.assertIn('duplicates',str(error.exception))
+
+    def test_both_fixed_endpoints_have_exact_eight_cases_and_preserve_all_query_representations(self):
+        from urllib.parse import urlsplit,parse_qs
+        batches={endpoint:probe.build_cases(date(2027,1,30),endpoint=endpoint)
+                 for endpoint in ('base','search')}
+        for endpoint,cases in batches.items():
+            probe.validate_case_results([probe.describe_case(case) for case in cases])
+            self.assertEqual(len(cases),8)
+            self.assertEqual({case.case_id for case in cases},set(probe.CASE_IDS))
+            for case in cases:
+                parsed=urlsplit(case.url)
+                self.assertEqual(parsed.scheme,'https')
+                self.assertEqual(parsed.netloc,'www.google.com')
+                self.assertEqual(parsed.path,'/travel/flights'+('/search' if endpoint=='search' else ''))
+                self.assertEqual(probe.describe_case(case)['endpoint'],endpoint)
+            self.assertEqual(parse_qs(urlsplit(cases[0].url).query),
+                             {'tfs':[cases[0].sent_tfs],'hl':['zh-TW'],'curr':['TWD']})
+        for base,search in zip(batches['base'],batches['search']):
+            self.assertEqual(base.case_id,search.case_id)
+            self.assertEqual(base.sent_tfs,search.sent_tfs)
+            self.assertEqual(base.params,search.params)
+            self.assertEqual(urlsplit(base.url).query,urlsplit(search.url).query)
+
+    def test_endpoint_cannot_be_an_arbitrary_url_or_path(self):
+        for endpoint in ('https://example.com','https://www.google.com/travel/flights','/search','SEARCH',''):
+            with self.assertRaisesRegex(ValueError,'Unsupported diagnostic endpoint'):
+                probe.build_cases(date(2027,1,30),endpoint=endpoint)
