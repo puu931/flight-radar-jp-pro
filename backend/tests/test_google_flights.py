@@ -143,3 +143,47 @@ class GoogleSourceSSRTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'parser changed'):
                 await self.source._scrape_async('TPE','NRT',DAY)
         self.client.get.assert_called_once()
+
+    async def test_state_error_details_are_bounded_public_text_without_script_or_http_secrets(self):
+        from app.sources.google_flights import GoogleFlightsFetchError
+        html=self.fixture.replace('幣別TWD','幣別USD')
+        html=html.replace('<title>Google 航班/機票</title>','<title>'+('標題'*300)+'</title>')
+        html=html.replace('<body>','<body><script>SECRET_SCRIPT_COOKIE_QUERY</script><style>SECRET_STYLE</style>')
+        html=html.replace('</body>',('<input aria-label="'+('額外城市'*150)+'">')*20+('測試正文'*2000)+'</body>')
+        response=self.response(html,url='https://www.google.com/travel/flights?q=SECRET_QUERY')
+        response.headers={'Set-Cookie':'SECRET_COOKIE','Authorization':'SECRET_HEADER'}
+        self.client.get.return_value=response
+        with self.assertRaises(GoogleFlightsFetchError) as caught:
+            await self.source._scrape_async('TPE','NRT',DAY)
+        error=caught.exception
+        self.assertEqual(str(error),'search_state_mismatch')
+        details=error.details
+        self.assertLessEqual(len(details['title']),200)
+        self.assertLessEqual(len(details['controls']),8)
+        self.assertTrue(all(len(label)<=200 for label in details['controls']))
+        self.assertLessEqual(len(details['body_excerpt']),1500)
+        self.assertLessEqual(len(details['date_lines']),3)
+        self.assertLessEqual(len(details['currency_context']),3)
+        self.assertEqual(details['card_count'],4)
+        self.assertFalse(details['checks']['currency_twd'])
+        self.assertTrue(details['checks']['origin'])
+        self.assertTrue(details['checks']['destination'])
+        self.assertTrue(details['checks']['departure_date'])
+        encoded=json.dumps(details,ensure_ascii=False)
+        self.assertLess(len(encoded),7000)
+        for forbidden in ('SECRET_SCRIPT','SECRET_STYLE','SECRET_COOKIE','SECRET_HEADER','SECRET_QUERY','<script','Set-Cookie','Authorization'):
+            self.assertNotIn(forbidden,encoded)
+
+    async def test_first_state_diagnostic_only_is_logged_once_per_source_instance(self):
+        from unittest.mock import patch
+        from app.sources.google_flights import GoogleFlightsFetchError
+        self.client.get.return_value=self.response(self.fixture.replace('幣別TWD','幣別USD'))
+        with patch('app.sources.google_flights.log.warning') as warning:
+            for _ in range(2):
+                with self.assertRaises(GoogleFlightsFetchError):
+                    await self.source._scrape_async('TPE','NRT',DAY)
+        diagnostics=[call for call in warning.call_args_list if 'state_diagnostic' in call.args[0]]
+        summaries=[call for call in warning.call_args_list if 'attempt=' in call.args[0]]
+        self.assertEqual(len(diagnostics),1)
+        self.assertEqual(len(summaries),2)
+        self.assertFalse(json.loads(diagnostics[0].args[-1])['checks']['currency_twd'])

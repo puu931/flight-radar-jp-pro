@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
+from itertools import islice
 from zoneinfo import ZoneInfo
 
 from .base import FlightOffer, FlightSource
@@ -80,15 +82,22 @@ def _build_search_url(origin: str, destination: str, day: date) -> str:
     return f"https://www.google.com/travel/flights?tfs={token}&hl=zh-TW&curr=TWD"
 
 
+def _search_state_checks(body: str, origin: str, destination: str, day: date, controls: list[str]) -> dict[str, bool]:
+    return {
+        "one_way": "單程" in body,
+        "economy": "經濟艙" in body,
+        "search_results": "搜尋結果" in body,
+        "currency_twd": "幣別TWD" in re.sub(r"\s+", "", body),
+        "origin": any(re.fullmatch(rf"從哪裡出發？ .* {origin}", label) is not None for label in controls),
+        "destination": any(re.fullmatch(rf"要去哪裡？ .* {destination}", label) is not None for label in controls),
+        "departure_date": re.search(rf"追蹤從[^\n]*{day.isoformat()}出發的票價", body) is not None,
+    }
+
+
 def _valid_search_state(body: str, origin: str, destination: str, day: date, controls: list[str]) -> bool:
     # Full year comes from Google's rendered price-tracking search description.
     # City labels alone cannot distinguish NRT from HND.
-    return bool(
-        "單程" in body and "經濟艙" in body and "搜尋結果" in body and "幣別TWD" in re.sub(r"\s+", "", body)
-        and any(re.fullmatch(rf"從哪裡出發？ .* {origin}", label) for label in controls)
-        and any(re.fullmatch(rf"要去哪裡？ .* {destination}", label) for label in controls)
-        and re.search(rf"追蹤從[^\n]*{day.isoformat()}出發的票價", body)
-    )
+    return all(_search_state_checks(body, origin, destination, day, controls).values())
 
 
 def _validated_card(label: str, origin: str, destination: str, day: date) -> Optional[dict]:
@@ -189,9 +198,10 @@ def _parse_aria_label(label: str, dep_date: date) -> Optional[dict]:
 class GoogleFlightsFetchError(RuntimeError):
     """A Google response could not establish trustworthy quote coverage."""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, details: dict | None = None) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.details = details
 
 
 def _parse_ssr_offers(html: str, origin: str, destination: str, day: date, url: str) -> list[FlightOffer]:
@@ -204,11 +214,23 @@ def _parse_ssr_offers(html: str, origin: str, destination: str, day: date, url: 
     if any(marker in body.lower() for marker in ("unusual traffic", "不是機器人", "驗證您是人類")):
         raise GoogleFlightsFetchError("verification_page")
     controls = [node.attributes.get("aria-label", "") for node in document.css("input[aria-label]")]
-    if not _valid_search_state(body, origin, destination, day, controls):
-        raise GoogleFlightsFetchError(
-            "search_state_mismatch", retryable=not controls or "系統發生錯誤" in body,
-        )
     cards = document.css('[aria-label*="新台幣"][aria-label*="搭乘"]')
+    if not _valid_search_state(body, origin, destination, day, controls):
+        title = document.css_first("title")
+        details = {
+            "title": title.text()[:200] if title else "",
+            "controls": [label[:200] for label in controls[:8]],
+            "body_excerpt": body[:1500],
+            "currency_context": [body[max(0, match.start() - 60):match.end() + 100]
+                                 for match in islice(re.finditer(r"TWD|幣別", body), 3)],
+            "date_lines": list(islice((line[:240] for line in body.splitlines()
+                                       if day.isoformat() in line), 3)),
+            "card_count": len(cards),
+            "checks": _search_state_checks(body, origin, destination, day, controls),
+        }
+        raise GoogleFlightsFetchError(
+            "search_state_mismatch", retryable=not controls or "系統發生錯誤" in body, details=details,
+        )
     if not cards:
         raise GoogleFlightsFetchError("quote_cards_missing", retryable=True)
     offers = []
@@ -253,6 +275,7 @@ class GoogleFlightsSource(FlightSource):
     def __init__(self) -> None:
         self._cache: dict[tuple[str, str, str], list[FlightOffer]] = {}
         self._client = None
+        self._state_diagnostic_logged = False
 
     def search(
         self,
@@ -341,6 +364,11 @@ class GoogleFlightsSource(FlightSource):
                          origin, destination, dep_date, len(offers))
                 return offers
             except GoogleFlightsFetchError as error:
+                if error.details is not None and not self._state_diagnostic_logged:
+                    self._state_diagnostic_logged = True
+                    log.warning("Google Flights SSR state_diagnostic %s→%s %s: %s",
+                                origin, destination, dep_date,
+                                json.dumps(error.details, ensure_ascii=False, sort_keys=True))
                 log.warning("Google Flights SSR %s→%s %s attempt=%d/2: %s",
                             origin, destination, dep_date, attempt + 1, error)
                 if not error.retryable or attempt == 1:
